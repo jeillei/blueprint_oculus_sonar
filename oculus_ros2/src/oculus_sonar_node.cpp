@@ -41,16 +41,14 @@ OculusSonarNode::OculusSonarNode()
     is_running_(this->declare_parameter<bool>("run",true)),
     sonar_viewer_(static_cast<rclcpp::Node*>(this)),
     frame_id_(this->declare_parameter<std::string>("frame_id", "sonar")),
-    odom_msg_parent_frame_id_(this->declare_parameter<std::string>("odom_msg_parent_frame_id", "world")),
-    fluid_density_(this->declare_parameter<float>("fluid_density", 997.0474)),
-    z_covariance_(this->declare_parameter<float>("z_covariance", 0.2))
+    temperature_warn_limit_(this->declare_parameter<double>("temperature_warn", params::TEMPERATURE_WARN_DEFAULT_VALUE)),
+    temperature_stop_limit_(this->declare_parameter<double>("temperature_stop", params::TEMPERATURE_STOP_DEFAULT_VALUE))
 
  {
   this->status_publisher_ = this->create_publisher<oculus_interfaces::msg::OculusStatus>("oculus/status", 1);
   this->ping_publisher_ = this->create_publisher<oculus_interfaces::msg::Ping>("oculus/ping", 1);
   this->temperature_publisher_ = this->create_publisher<sensor_msgs::msg::Temperature>("oculus/temperature", 1);
   this->pressure_publisher_ = this->create_publisher<sensor_msgs::msg::FluidPressure>("oculus/pressure", 1);
-  this->depth_odom_publisher_ = this->create_publisher<nav_msgs::msg::Odometry>("oculus/depth/odometry", 1);
 
   this->sonar_driver_ = std::make_shared<SonarDriver>(this->io_service_.io_service());
   this->io_service_.start();
@@ -111,11 +109,44 @@ OculusSonarNode::OculusSonarNode()
 
   this->sonar_driver_->add_status_callback(std::bind(&OculusSonarNode::publishStatus, this, std::placeholders::_1));
   this->sonar_driver_->add_ping_callback(std::bind(&OculusSonarNode::publishPing, this, std::placeholders::_1));
+    // callback on dummy messages to reactivate the pings as needed
+  this->sonar_driver_->add_dummy_callback(std::bind(&OculusSonarNode::handleDummy, this));
+
 }
 
 OculusSonarNode::~OculusSonarNode() {
   this->io_service_.stop();
 }
+
+void OculusSonarNode::checkOverheating(const double& new_temperature) {
+  is_overheating_ = new_temperature >= temperature_stop_limit_;
+}
+
+void OculusSonarNode::enableRunMode() {
+  this->sonar_driver_->resume();  // Quitting sonar standby mode
+  this->set_parameter(rclcpp::Parameter("run", true));  // Important to set before is_running_
+  is_running_ = true;  // Important to set after "run" ros parameter
+}
+
+void OculusSonarNode::disableRunMode() {
+  this->sonar_driver_->standby();  // Going in sonar standby mode
+  this->set_parameter(rclcpp::Parameter("run", false));  // Important to set before is_running_
+  is_running_ = false;  // Important to set after "run" ros parameter
+  RCLCPP_INFO(this->get_logger(), "Going to standby mode");
+}
+
+int OculusSonarNode::get_subscription_count() const {
+  return this->ping_publisher_->get_subscription_count() + sonar_viewer_.image_publisher_->get_subscription_count();
+}
+
+void OculusSonarNode::handleDummy() {
+  if (is_running_ && get_subscription_count() > 0 && !is_overheating_ && currentSonarParameters_.ping_rate != pingRateStandby) {
+    RCLCPP_INFO(this->get_logger(), "Exiting standby mode");
+    enableRunMode();
+  }
+}
+
+
 
 void OculusSonarNode::setMinimalFlags(uint8_t& flags) const {
   flags |= flagByte::RANGE_AS_METERS  // always in meters
@@ -158,30 +189,23 @@ void OculusSonarNode::publishStatus(const OculusStatusMsg& status) {
   oculus::toMsg(msg, status);
   this->status_publisher_->publish(msg);
 
-  sensor_msgs::msg::Temperature temperature_ros_msg;
-  temperature_ros_msg.header.frame_id = frame_id_;
-  temperature_ros_msg.header.stamp = this->now();
-  temperature_ros_msg.temperature = status.temperature6;  // Measurement of the Temperature in Degrees Celsius
-  temperature_ros_msg.variance = 0;  // 0 is interpreted as variance unknown
-  this->temperature_publisher_->publish(temperature_ros_msg);
+  if (!is_running_) {
+    checkOverheating(status.temperature6);
+    sensor_msgs::msg::Temperature temperature_ros_msg;
+    temperature_ros_msg.header.frame_id = frame_id_;
+    temperature_ros_msg.header.stamp = this->now();
+    temperature_ros_msg.temperature = status.temperature6;  // Measurement of the Temperature in Degrees Celsius
+    temperature_ros_msg.variance = 0;  // 0 is interpreted as variance unknown
+    this->temperature_publisher_->publish(temperature_ros_msg);
 
-  sensor_msgs::msg::FluidPressure pressure_ros_msg;
-  pressure_ros_msg.header.frame_id = frame_id_;
-  pressure_ros_msg.header.stamp = this->now();
-  pressure_ros_msg.fluid_pressure = status.pressure;  // Pressure reading in Pascals.
-  pressure_ros_msg.variance = 0;  // 0 is interpreted as variance unknown
-  this->pressure_publisher_->publish(pressure_ros_msg);
+    sensor_msgs::msg::FluidPressure pressure_ros_msg;
+    pressure_ros_msg.header.frame_id = frame_id_;
+    pressure_ros_msg.header.stamp = this->now();
+    pressure_ros_msg.fluid_pressure = status.pressure;  // Pressure reading in Pascals.
+    pressure_ros_msg.variance = 0;  // 0 is interpreted as variance unknown
+    this->pressure_publisher_->publish(pressure_ros_msg);
+  }
 
-  nav_msgs::msg::Odometry odom_ros_msg;
-  odom_ros_msg.header.frame_id = odom_msg_parent_frame_id_;
-  odom_ros_msg.header.stamp = this->now();
-  odom_ros_msg.child_frame_id = frame_id_;
-  odom_ros_msg.pose.pose.position.x = 0.0;
-  odom_ros_msg.pose.pose.position.y = 0.0;
-  float depth = (status.pressure-101300) / (fluid_density_ * ACCL_GRAVITY); //P = rho*g*h - P0
-  odom_ros_msg.pose.pose.position.z = depth;
-  odom_ros_msg.pose.covariance [14] = z_covariance_;
-  this->depth_odom_publisher_->publish(odom_ros_msg);
 }
 
 void OculusSonarNode::updateRosConfig() {
@@ -205,6 +229,27 @@ void OculusSonarNode::updateRosConfig() {
 
 
 void OculusSonarNode::publishPing(const oculus::PingMessage::ConstPtr& ping) {
+  checkOverheating(ping->temperature());
+  if (!is_running_) {
+    disableRunMode();
+  } else if (get_subscription_count() == 0) {
+    RCLCPP_INFO(this->get_logger(), "There is no subscriber nor to ping topic neither to image topic.");
+    disableRunMode();
+  } else if (currentSonarParameters_.ping_rate == pingRateStandby) {
+    RCLCPP_INFO_STREAM(this->get_logger(), "ping_rate mode is seted to " << pingRateStandby << ".");
+    disableRunMode();
+  } else if (is_overheating_) {
+    RCLCPP_FATAL_STREAM(this->get_logger(), "Temperature of sonar is to high ("
+                                                << ping->temperature()
+                                                << "°C). Make sur the sonar is underwatter. Security limit set at "
+                                                << temperature_stop_limit_ << "°C");
+    disableRunMode();
+  } else if (ping->temperature() >= temperature_warn_limit_) {
+    RCLCPP_WARN_STREAM(this->get_logger(), "Temperature of sonar is to high ("
+                                               << ping->temperature()
+                                               << "°C). Make sur the sonar is underwatter. Security limit set at "
+                                               << temperature_stop_limit_ << "°C");
+  }
 
   // Update current config with ping information
   currentSonarParameters_.frequency_mode = ping->master_mode();
@@ -230,16 +275,6 @@ void OculusSonarNode::publishPing(const oculus::PingMessage::ConstPtr& ping) {
   pressure_ros_msg.variance = 0;  // 0 is interpreted as variance unknown
   this->pressure_publisher_->publish(pressure_ros_msg);
 
-  nav_msgs::msg::Odometry odom_ros_msg;
-  odom_ros_msg.header.frame_id = odom_msg_parent_frame_id_;
-  odom_ros_msg.header.stamp = this->now();
-  odom_ros_msg.child_frame_id = frame_id_;
-  odom_ros_msg.pose.pose.position.x = 0.0;
-  odom_ros_msg.pose.pose.position.y = 0.0;
-  float depth = (msg.pressure-101300) / (fluid_density_ * ACCL_GRAVITY); //P = rho*g*h - P0
-  odom_ros_msg.pose.pose.position.z = depth;
-  odom_ros_msg.pose.covariance [14] = z_covariance_;
-  this->depth_odom_publisher_->publish(odom_ros_msg);
   // TODO(hugoyvrn, publish bearings)
 
   // ping : OculusMsg. msg : ROS custom msg.
@@ -419,15 +454,28 @@ rcl_interfaces::msg::SetParametersResult OculusSonarNode::setConfigCallback(cons
   result.reason = "";
 
   for (const rclcpp::Parameter& param : parameters) {
-    if (param.get_name() == "run") {
+        if (param.get_name() == "run") {
       if (!is_running_ || param.as_bool()) {
-        if (currentSonarParameters_.ping_rate == pingRateStandby) {
+        if (get_subscription_count() == 0 || is_overheating_ || currentSonarParameters_.ping_rate == pingRateStandby) {
           result.successful = false;
-          result.reason += " ping_rate mode is seted to " + std::to_string(pingRateStandby) + ".";
+          result.reason = "The condition to go in run mode are not meeted.";
+          if (get_subscription_count() == 0) {
+            result.reason += " There is no subscriber nor to ping topic neither to image topic.";
+          }
+          if (is_overheating_) {
+            result.reason +=
+                " Temperature of sonar is to high."
+                " Make sur the sonar is underwatter. Security limit set at " +
+                std::to_string(temperature_stop_limit_) + "°C";
+          }
+          if (currentSonarParameters_.ping_rate == pingRateStandby) {
+            result.reason += " ping_rate mode is seted to " + std::to_string(pingRateStandby) + ".";
+          }
           return result;
         }
       }
       is_running_ = param.as_bool();
+
 
     } else if (std::find(dynamic_parameters_names_.begin(), dynamic_parameters_names_.end(), param.get_name()) !=
                dynamic_parameters_names_.end()) {

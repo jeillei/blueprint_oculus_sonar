@@ -52,7 +52,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/fluid_pressure.hpp>
 #include <sensor_msgs/msg/temperature.hpp>
-#include <nav_msgs/msg/odometry.hpp>
 
 struct SonarParameters {
   int frequency_mode;
@@ -80,7 +79,8 @@ const int NBEAMS = 0x40;  // bit 6: enable 512 beams
 }  // namespace flagByte
 
 namespace params {
-
+const double TEMPERATURE_WARN_DEFAULT_VALUE = 30.;
+const double TEMPERATURE_STOP_DEFAULT_VALUE = 35.;
 const bool RUN_MODE_DEFAULT_VALUE = false;
 
 struct BoolParam {
@@ -168,16 +168,13 @@ private:
 
   SonarViewer sonar_viewer_;
   const std::string frame_id_;
-  const std::string odom_msg_parent_frame_id_;
-  float fluid_density_;
-  float z_covariance_;
-  float ACCL_GRAVITY = 9.80665;
+  const double temperature_warn_limit_;
+  const double temperature_stop_limit_;
 
   rclcpp::Publisher<oculus_interfaces::msg::OculusStatus>::SharedPtr status_publisher_{nullptr};
   rclcpp::Publisher<oculus_interfaces::msg::Ping>::SharedPtr ping_publisher_{nullptr};
   rclcpp::Publisher<sensor_msgs::msg::Temperature>::SharedPtr temperature_publisher_{nullptr};
   rclcpp::Publisher<sensor_msgs::msg::FluidPressure>::SharedPtr pressure_publisher_{nullptr};
-  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr depth_odom_publisher_{nullptr};
 
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_{nullptr};
 
@@ -203,6 +200,7 @@ private:
   void publishStatus(const OculusStatusMsg& status);
   void publishPing(const oculus::PingMessage::ConstPtr& pingMetadata);
   void handleDummy();
+  
 };
 
 template <class T>

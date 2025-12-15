@@ -1,0 +1,11 @@
+/build/
+/install/
+/log/
+**/.cmake/
+**/CMakeFiles/
+**/CMakeCache.txt
+**/*.o
+**/*.so
+**/__pycache__/
+**/*.pyc
+
